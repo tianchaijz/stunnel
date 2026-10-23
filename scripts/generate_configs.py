@@ -81,8 +81,8 @@ def parse_options(argv: Sequence[str]) -> Options:
     parser.add_argument('--transport', choices=('anytls', 'tlstcp', 'quic', 's2n-quic'), default='anytls')
     parser.add_argument('--socks5-listen', type=endpoint, default=endpoint('127.0.0.1:1080'),
                         help='SOCKS5 proxy listener (default: 127.0.0.1:1080)')
-    parser.add_argument('--http-listen', type=endpoint, default=endpoint('127.0.0.1:8080'),
-                        help='HTTP proxy listener (default: 127.0.0.1:8080)')
+    parser.add_argument('--http-listen', type=endpoint, default=endpoint('127.0.0.1:1090'),
+                        help='HTTP proxy listener (default: 127.0.0.1:1090)')
     parser.add_argument('--output', type=Path, default=Path('deployment'),
                         help='new directory under an existing parent (default: ./deployment in the current working directory)')
     parser.add_argument('--certgen', help='built Rust certgen path or executable on PATH')
@@ -112,7 +112,8 @@ def parse_options(argv: Sequence[str]) -> Options:
     if not output.parent.is_dir():
         parser.error('output parent must be an existing directory')
     root = Path(__file__).resolve().parents[1]
-    candidates = [args.certgen] if args.certgen else [str(root / 'target/release/certgen'),
+    candidates = [args.certgen] if args.certgen else [str(Path(__file__).resolve().with_name('certgen')),
+                                                     str(root / 'target/release/certgen'),
                                                      str(root / 'target/debug/certgen')]
     binary = next((shutil.which(value) for value in candidates if shutil.which(value)), None)
     if binary is None:

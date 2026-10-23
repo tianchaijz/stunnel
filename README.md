@@ -40,7 +40,7 @@ To create portable client, relay, and server bundles with certificates, use the 
 2. modify `config/client.toml` and `config/server.toml`
 3. start server(`./stunnel_server --config config/server.toml`) and client(`./stunnel_client --config config/client.toml`) with the same cert
 
-Browser connect client address(`127.0.0.1:1080`) via SOCKS5 or connect client address(`127.0.0.1:8080`) via HTTP.
+Browser connect client address(`127.0.0.1:1080`) via SOCKS5 or connect client address(`127.0.0.1:1090`) via HTTP.
 
 ## AnyTLS
 
