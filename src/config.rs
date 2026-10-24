@@ -48,6 +48,7 @@ pub struct ReverseProxyConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "RawClientConfig")]
 pub struct ClientConfig {
+    pub routing: crate::routing::Routing,
     #[serde(default)]
     pub route_strategy: RouteStrategy,
     pub socks5_listen: SocketAddr,
@@ -65,6 +66,8 @@ pub struct ClientConfig {
 
 #[derive(Deserialize)]
 struct RawClientConfig {
+    #[serde(default)]
+    routing: crate::routing::Routing,
     #[serde(default)]
     route_strategy: RouteStrategy,
     socks5_listen: SocketAddr,
@@ -101,6 +104,7 @@ impl TryFrom<RawClientConfig> for ClientConfig {
             ],
         };
         Ok(Self {
+            routing: raw.routing,
             route_strategy: raw.route_strategy,
             socks5_listen: raw.socks5_listen,
             http_listen: raw.http_listen,
@@ -406,6 +410,7 @@ mod tests {
     #[test]
     fn tls_tcp_ignores_quic_and_reverse_proxy_config() {
         let config = ClientConfig {
+            routing: Default::default(),
             route_strategy: RouteStrategy::Failover,
             otel: client_otel(),
             socks5_listen: "127.0.0.1:1080".parse().unwrap(),
@@ -756,5 +761,71 @@ mod failover_tests {
         client.validate().unwrap();
         client.servers.push(client.servers[0].clone());
         assert!(client.validate().is_err());
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawRoutingConfig {
+    #[serde(default = "enabled")]
+    bypass_local: bool,
+    #[serde(default)]
+    rules: Vec<RawRoutingRule>,
+}
+fn enabled() -> bool {
+    true
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRoutingRule {
+    cidr: Option<String>,
+    domain: Option<String>,
+    action: crate::routing::Action,
+}
+impl TryFrom<RawRoutingConfig> for crate::routing::Routing {
+    type Error = String;
+    fn try_from(raw: RawRoutingConfig) -> Result<Self, String> {
+        let rules = raw
+            .rules
+            .into_iter()
+            .map(|r| crate::routing::Rule::new(r.cidr, r.domain, r.action))
+            .collect::<Result<_, _>>()?;
+        Ok(Self::new(raw.bypass_local, rules))
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    use crate::routing::{Action, Target};
+    fn config(array: bool, routing: &str) -> String {
+        format!(
+            "socks5_listen='127.0.0.1:1080'\nhttp_listen='127.0.0.1:1090'\n{}server_addr='127.0.0.1:4443'\nserver_name='localhost'\nserver_cert='cert.pem'\nprivate_key='key.pem'\ntunnel_type='quic'\n{routing}",
+            if array { "[[servers]]\n" } else { "" }
+        )
+    }
+    #[test]
+    fn both_client_shapes_default_to_local_bypass_and_accept_ordered_overrides() {
+        let local = Target::parse("localhost:80").unwrap();
+        for array in [false, true] {
+            let client: ClientConfig = toml::from_str(&config(array, "")).unwrap();
+            assert_eq!(client.routing.action(&local), Action::Direct);
+            let client: ClientConfig =
+                toml::from_str(&config(array, "[routing]\nbypass_local=false")).unwrap();
+            assert_eq!(client.routing.action(&local), Action::Tunnel);
+            let client: ClientConfig = toml::from_str(&config(
+                array,
+                "[routing]\n[[routing.rules]]\ndomain='localhost'\naction='tunnel'",
+            ))
+            .unwrap();
+            assert_eq!(client.routing.action(&local), Action::Tunnel);
+            assert!(
+                toml::from_str::<ClientConfig>(&config(
+                    array,
+                    "[routing]\n[[routing.rules]]\ncidr='10.1.2.3/8'\naction='direct'"
+                ))
+                .is_err()
+            );
+        }
     }
 }

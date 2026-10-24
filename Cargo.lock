@@ -2404,6 +2404,7 @@ dependencies = [
  "futures",
  "httparse",
  "httpproxy",
+ "ipnet",
  "log",
  "metrics",
  "metrics-exporter-otel",

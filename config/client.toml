@@ -32,3 +32,17 @@ anytls = { password = "replace-with-a-shared-secret" }
 
 # logging to the ULS on macOS
 # macos_logging = { enable = false, subsystem = "stunnel" }
+
+# Client destination routing. Rules run before the built-in local preset.
+[routing]
+bypass_local = true
+
+# Reach this private network at the remote endpoint.
+# [[routing.rules]]
+# cidr = "10.20.0.0/16"
+# action = "tunnel"
+
+# Resolve and connect to these names on this client.
+# [[routing.rules]]
+# domain = "*.office.example"
+# action = "direct"

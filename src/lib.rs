@@ -5,6 +5,7 @@ pub mod config;
 pub mod metrics;
 pub mod proxy;
 pub mod quic;
+pub mod routing;
 pub mod telemetry;
 pub mod tlstcp;
 pub mod tunnel;

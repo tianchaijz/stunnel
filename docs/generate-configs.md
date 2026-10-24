@@ -78,3 +78,5 @@ python3 scripts/test_generate_configs.py
 ```
 
 Set `STUNNEL_CERTGEN=/path/to/certgen` to use another built binary for the tests. Checks requiring real certificate generation are skipped if no binary is available.
+
+Generated clients include `[routing] bypass_local = true`. Local destinations connect from the client. Ordered domain/CIDR exceptions are described in [client routing](routing.md). Server and relay bundles do not use this policy.

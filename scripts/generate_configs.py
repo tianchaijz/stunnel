@@ -178,7 +178,11 @@ def render_peers(table: str, peers: Sequence[Listener], transport: str) -> str:
 def write_client(directory: Path, options: Options, peers: Sequence[Listener]) -> None:
     directory.mkdir(mode=0o700)
     config = (f'socks5_listen = "{options.socks5_listen}"\n'
-              f'http_listen = "{options.http_listen}"\n')
+              f'http_listen = "{options.http_listen}"\n'
+              '\n[routing]\nbypass_local = true\n'
+              '# Rules run in order before the local preset. See ../README.md.\n'
+              '# [[routing.rules]]\n# cidr = "10.20.0.0/16"\n# action = "tunnel"\n'
+              '# [[routing.rules]]\n# domain = "*.office.example"\n# action = "direct"\n')
     (directory / 'config.toml').write_text(config + render_peers('servers', peers, options.transport))
     copy_credentials(directory, peers)
 
@@ -219,6 +223,9 @@ def generate(options: Options) -> None:
                             'Output must be a new directory. Existing output is refused.\n\n'
                             f'Transport: `{options.transport}`. HTTP proxy: `{options.http_listen}`. '
                             f'SOCKS5 proxy: `{options.socks5_listen}`. No telemetry destination is configured.\n\n')
+            instructions += ('The client `[routing]` policy sends local destinations directly from the client by default. '
+                             'Ordered `[[routing.rules]]` entries can select `direct` or `tunnel` by CIDR or domain before the local preset. '
+                             'Unmatched destinations use the tunnel. Set `bypass_local = false` to disable the local preset while retaining explicit rules.\n\n')
             if relays:
                 instructions += (f'The client tries [{", ".join(relay.name for relay in relays)}] in order. '
                                  f'Each relay tries [{server_names}] in order. '

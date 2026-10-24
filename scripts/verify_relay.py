@@ -189,7 +189,7 @@ def verify(directory, topology):
                 upstream = peer(ckeys, egress, '10.211.2.2:23200', 'BC-secret')
                 server_config(bconfig, bkeys, ingress, 'AB-secret', upstream)
                 socks, http = smoke.free_port(), smoke.free_port()
-                aconfig.write_text('socks5_listen = "127.0.0.1:%d"\nhttp_listen = "127.0.0.1:%d"\n' % (socks, http) + peer(bkeys, ingress, '10.211.1.2:23200', 'AB-secret'))
+                aconfig.write_text('socks5_listen = "127.0.0.1:%d"\nhttp_listen = "127.0.0.1:%d"\n' % (socks, http) + peer(bkeys, ingress, '10.211.1.2:23200', 'AB-secret') + '\n[routing]\nbypass_local = false\n')
                 with contextlib.ExitStack() as stack:
                     c = stack.enter_context(service(topology, 'c', 'stunnel_server', cconfig, directory, label + '-c'))
                     b = stack.enter_context(service(topology, 'b', 'stunnel_server', bconfig, directory, label + '-b'))
@@ -248,7 +248,7 @@ def direct_reverse(directory, topology):
             config = 'socks5_listen = "127.0.0.1:%d"\nhttp_listen = "127.0.0.1:%d"\n' % (socks, http)
             config += peer(keys, transport, '10.211.1.2:23200', 'unused')
             config += '[[reverse_proxy]]\nlisten = "127.0.0.1:23300"\ntarget = "127.0.0.1:%d"\n' % TARGET
-            client.write_text(config)
+            client.write_text(config + '\n[routing]\nbypass_local = false\n')
             with service(topology, 'b', 'stunnel_server', server, directory, 'reverse-' + transport + '-b') as b:
                 topology.ready('b', b)
                 with service(topology, 'a', 'stunnel_client', client, directory, 'reverse-' + transport + '-a') as a:

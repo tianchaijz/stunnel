@@ -194,6 +194,8 @@ private_key = "%s"
 tunnel_type = "%s"
 [anytls]
 password = "%s"
+[routing]
+bypass_local = false
 ''' % (socks, http, server_port, directory / 'stunnel_cert.pem', directory / 'private_key.pem', transport, password))
     return path, socks, http
 

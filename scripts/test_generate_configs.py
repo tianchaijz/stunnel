@@ -68,6 +68,8 @@ class GeneratorTests(unittest.TestCase):
         client = (self.output / 'client/config.toml').read_text()
         self.assertIn('socks5_listen = "127.0.0.1:1080"', client)
         self.assertIn('http_listen = "127.0.0.1:1090"', client)
+        self.assertIn('[routing]\nbypass_local = true', client)
+        self.assertIn('# [[routing.rules]]', client)
         original = {p.relative_to(self.output): p.read_bytes()
                     for p in self.output.rglob('*') if p.is_file()}
         repeated = subprocess.run(command, cwd=self.root, capture_output=True, text=True)

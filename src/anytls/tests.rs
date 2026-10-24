@@ -49,6 +49,7 @@ impl Fixture {
         )
         .unwrap();
         let config = ClientConfig {
+            routing: Default::default(),
             route_strategy: crate::config::RouteStrategy::Failover,
             otel: crate::telemetry::OtelConfig::default(),
             socks5_listen: "127.0.0.1:0".parse().unwrap(),

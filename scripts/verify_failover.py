@@ -203,7 +203,7 @@ class Topology(relay.Topology):
                 config += 'route_strategy = "%s"\n' % strategy
                 config += '\n'.join(peer.config(self.directory, 'servers') for peer in peers)
             path = self.directory / 'client.toml'
-            path.write_text(config)
+            path.write_text(config + '\n[routing]\nbypass_local = false\n')
             child = stack.enter_context(smoke.process('stunnel_client', path, self.directory, 'client'))
             smoke.ready(child, http)
             yield socks, http
@@ -268,16 +268,29 @@ def rejected(http):
     assert time.monotonic() - started < 12, 'all-down exceeded setup budget plus tolerance'
 
 
+def no_udp_reply(udp):
+    try:
+        udp.recvfrom(2048)
+    except TimeoutError:
+        return
+    raise AssertionError('failed remote UDP flow produced a reply')
+
+
+def wait_committed_udp(topology, before):
+    deadline = time.monotonic() + 12
+    while len(topology.events('primary', 'committed-udp')) == before:
+        assert time.monotonic() < deadline, 'committed peer did not receive UDP payload'
+        time.sleep(.05)
+
+
 def rejected_udp(topology, socks):
     before = {name: len(topology.events(name, 'udp')) for name in topology.pids}
     control, address = smoke.socks_open(socks, 3, ('0.0.0.0', 0))
     with control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-        control.settimeout(13)
+        udp.settimeout(1)
         packet = b'\x00\x00\x00\x01' + socket.inet_aton('127.0.0.1') + struct.pack('!H', TARGET)
-        started = time.monotonic()
         udp.sendto(packet + b'all-down-must-not-arrive', ('127.0.0.1', address[1]))
-        assert control.recv(1) == b'', 'all-down UDP association stayed open'
-        assert time.monotonic() - started < 12, 'UDP rejection exceeded setup budget plus tolerance'
+        no_udp_reply(udp)
     for name in before:
         assert len(topology.events(name, 'udp')) == before[name], 'all-down UDP payload reached a destination'
 
@@ -324,7 +337,7 @@ def verify(topology, exhaustive):
             rejected(ports[1])
             with topology.server(primary):
                 flows(topology, ports, 'primary', side + '-singleton-recovery')
-        print('PASS', side, 'three-peer fair budget, bounded TCP/UDP all-down rejection, singleton immediate recovery', flush=True)
+        print('PASS', side, 'three-peer fair budget, bounded TCP rejection and UDP all-down drop, singleton immediate recovery', flush=True)
         with topology.backend('primary', 'committed'), topology.backend('backup'), topology.server(backup), topology.frontend(side, [topology.peer('primary', 'tlstcp'), backup]) as ports:
             before = len(topology.events('backup', 'connect'))
             committed_before = len(topology.events('primary', 'committed'))
@@ -338,10 +351,11 @@ def verify(topology, exhaustive):
             committed_before = len(topology.events('primary', 'committed-udp'))
             control, address = smoke.socks_open(ports[0], 3, ('0.0.0.0', 0))
             with control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-                control.settimeout(13)
+                udp.settimeout(1)
                 packet = b'\x00\x00\x00\x01' + socket.inet_aton('127.0.0.1') + struct.pack('!H', TARGET)
                 udp.sendto(packet + b'never-replay-udp', ('127.0.0.1', address[1]))
-                assert control.recv(1) == b'', 'committed UDP association stayed open'
+                wait_committed_udp(topology, committed_before)
+                no_udp_reply(udp)
             assert topology.events('primary', 'committed-udp')[committed_before:] == [b'never-replay-udp'], 'committed peer did not receive UDP payload'
             assert len(topology.events('backup', 'udp')) == udp_before, 'UDP application data replayed after valid bind'
         print('PASS', side, 'no retry after valid bind and established close', flush=True)

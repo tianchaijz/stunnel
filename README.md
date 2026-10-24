@@ -112,3 +112,5 @@ opens streams on the same QUIC connection.
 A server can forward all TCP and UDP tunnels through another STunnel server using an optional `[upstream]` table. Both encrypted hops independently support TLS/TCP, AnyTLS, Quinn, and s2n-quic. See [the relay guide](docs/relay.md) and [sample relay configuration](config/relay.toml).
 
 Ordered forward failover is available through client `[[servers]]` and relay `[[upstreams]]` lists. Peers can use different transports and credentials. See [the failover reference](docs/failover.md) for deadlines, recovery, and reverse-proxy restrictions.
+
+Client proxies bypass the tunnel for localhost, loopback, private and link-local IP destinations by default, even while tunnel peers are offline. Use ordered domain or CIDR [routing rules](docs/routing.md) to override that behavior, including reaching private networks at the remote endpoint. Set `[routing] bypass_local = false` to disable the built-in local preset.
