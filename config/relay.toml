@@ -1,5 +1,5 @@
 # B accepts A with its own certificate. A's client config points to B.
-listen = "0.0.0.0:12345"
+listen = "0.0.0.0:4443"
 priv_key = "relay-key.pem"
 cert = "relay-cert.pem"
 
@@ -12,7 +12,7 @@ password = "replace-ab-secret"
 
 # C uses an ordinary server config without upstream.
 [upstream]
-server_addr = "192.0.2.30:12345"
+server_addr = "192.0.2.30:4443"
 server_name = "exit.example"
 server_cert = "exit-cert.pem"
 private_key = "exit-key.pem"

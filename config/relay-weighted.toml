@@ -1,5 +1,5 @@
 route_strategy = "weighted_round_robin"
-listen = "0.0.0.0:12345"
+listen = "0.0.0.0:4443"
 priv_key = "relay-key.pem"
 cert = "relay-cert.pem"
 
@@ -13,7 +13,7 @@ password = "replace-inbound-secret"
 # Each server_name must match that upstream's TLS certificate.
 [[upstreams]]
 weight = 3
-server_addr = "192.0.2.30:12345"
+server_addr = "192.0.2.30:4443"
 server_name = "primary.example"
 server_cert = "primary-cert.pem"
 private_key = "primary-key.pem"
@@ -21,7 +21,7 @@ tunnel_type = "tlstcp"
 
 [[upstreams]]
 weight = 1
-server_addr = "192.0.2.40:12345"
+server_addr = "192.0.2.40:4443"
 server_name = "backup.example"
 server_cert = "backup-cert.pem"
 private_key = "backup-key.pem"

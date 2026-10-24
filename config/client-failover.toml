@@ -2,7 +2,7 @@ socks5_listen = "127.0.0.1:1080"
 http_listen = "127.0.0.1:1090"
 
 [[servers]]
-server_addr = "192.0.2.10:12345"
+server_addr = "192.0.2.10:4443"
 server_name = "primary.example"
 server_cert = "primary-cert.pem"
 private_key = "primary-key.pem"
@@ -12,7 +12,7 @@ tunnel_type = "quic"
 cc = "bbr"
 
 [[servers]]
-server_addr = "192.0.2.20:12345"
+server_addr = "192.0.2.20:4443"
 server_name = "backup.example"
 server_cert = "backup-cert.pem"
 private_key = "backup-key.pem"

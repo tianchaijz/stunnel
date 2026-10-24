@@ -12,7 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from typing import Sequence
+from typing import Literal, Sequence
 
 
 @dataclass(frozen=True)
@@ -36,7 +36,7 @@ class Endpoint:
 @dataclass(frozen=True)
 class Options:
     servers: tuple[Endpoint, ...]
-    relay: Endpoint | None
+    relays: tuple[Endpoint, ...]
     transport: str
     socks5_listen: Endpoint
     http_listen: Endpoint
@@ -45,11 +45,17 @@ class Options:
 
 
 @dataclass(frozen=True)
+class Credentials:
+    name: Literal['server', 'relay']
+    material_dir: Path
+    password: str | None = field(repr=False)
+
+
+@dataclass(frozen=True)
 class Listener:
     name: str
     endpoint: Endpoint
-    material_dir: Path
-    password: str | None = field(repr=False)
+    credentials: Credentials
 
 
 def endpoint(value: str) -> Endpoint:
@@ -70,13 +76,17 @@ def endpoint(value: str) -> Endpoint:
         raise argparse.ArgumentTypeError('expected numeric IP:PORT (bracket IPv6), port 1..65535') from None
 
 
+DEFAULT_SERVERS = ('203.0.113.10:4443', '203.0.113.11:4443')
+DEFAULT_RELAYS = ('198.51.100.20:4443', '198.51.100.21:4443')
+
+
 def parse_options(argv: Sequence[str]) -> Options:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--server', type=endpoint, action='append',
-                        help='advertised server IP:PORT (default: 203.0.113.10:12345); repeat for ordered backups')
+                        help=f'advertised server IP:PORT (default: {", ".join(DEFAULT_SERVERS)}); repeat to replace defaults with ordered backups')
     relay = parser.add_mutually_exclusive_group()
-    relay.add_argument('--relay', type=endpoint, default=endpoint('198.51.100.20:12345'),
-                       help='advertised relay IP:PORT (default: 198.51.100.20:12345)')
+    relay.add_argument('--relay', type=endpoint, action='append',
+                       help=f'advertised relay IP:PORT (default: {", ".join(DEFAULT_RELAYS)}); repeat to replace defaults with ordered backups')
     relay.add_argument('--no-relay', action='store_true', help='connect directly to the servers')
     parser.add_argument('--transport', choices=('anytls', 'tlstcp', 'quic', 's2n-quic'), default='anytls')
     parser.add_argument('--socks5-listen', type=endpoint, default=endpoint('127.0.0.1:1080'),
@@ -88,18 +98,17 @@ def parse_options(argv: Sequence[str]) -> Options:
     parser.add_argument('--certgen', help='built Rust certgen path or executable on PATH')
     args = parser.parse_args(argv)
     if args.server is None:
-        args.server = [endpoint('203.0.113.10:12345')]
-    if args.no_relay:
-        args.relay = None
-    endpoints = args.server + ([args.relay] if args.relay else [])
+        args.server = [endpoint(value) for value in DEFAULT_SERVERS]
+    relays = () if args.no_relay else tuple(args.relay or map(endpoint, DEFAULT_RELAYS))
+    endpoints = (*args.server, *relays)
     identities = [(item.canonical_ip, item.port) for item in endpoints]
     if any(item.canonical_ip.is_unspecified or item.canonical_ip.is_multicast for item in endpoints):
         parser.error('advertised endpoints must be unicast, non-wildcard addresses')
     if len(set(identities)) != len(identities):
         parser.error('advertised endpoints must be distinct')
-    if args.relay and any(item.port == args.relay.port and item.canonical_ip.is_loopback
-                          and (args.relay.ip.version == 6 or item.canonical_ip.version == 4)
-                          for item in args.server):
+    if any(item.port == relay.port and item.canonical_ip.is_loopback
+           and (relay.ip.version == 6 or item.canonical_ip.version == 4)
+           for relay in relays for item in args.server):
         parser.error('upstream points to the relay wildcard listener')
     socks, http = args.socks5_listen, args.http_listen
     if socks.port == http.port and (socks.canonical_ip == http.canonical_ip
@@ -118,35 +127,40 @@ def parse_options(argv: Sequence[str]) -> Options:
     binary = next((shutil.which(value) for value in candidates if shutil.which(value)), None)
     if binary is None:
         parser.error('certgen executable not found; run cargo build --bins or pass --certgen')
-    return Options(tuple(args.server), args.relay, args.transport, socks, http,
+    return Options(tuple(args.server), relays, args.transport, socks, http,
                    output, Path(binary).resolve())
 
 
-def create_listener(name: str, address: Endpoint, options: Options, scratch: Path) -> Listener:
-    directory = scratch / name
+def create_listeners(group: Literal['server', 'relay'], addresses: Sequence[Endpoint],
+                     options: Options, scratch: Path) -> tuple[Listener, ...]:
+    if not addresses:
+        return ()
+    directory = scratch / group
     directory.mkdir(mode=0o700)
     try:
         subprocess.run([str(options.certgen)], cwd=directory, check=True, timeout=30,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
-        raise ValueError(f'certgen timed out for {name}') from None
+        raise ValueError(f'certgen timed out for {group}') from None
     except subprocess.CalledProcessError:
-        raise ValueError(f'certgen failed for {name}') from None
+        raise ValueError(f'certgen failed for {group}') from None
     for filename in ('stunnel_cert.pem', 'private_key.pem'):
         path = directory / filename
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
-            raise ValueError(f'certgen did not produce regular, nonempty PEM files for {name}')
+            raise ValueError(f'certgen did not produce regular, nonempty PEM files for {group}')
         path.chmod(0o600)
     password = secrets.token_urlsafe(32) if options.transport == 'anytls' else None
-    return Listener(name, address, directory, password)
+    credentials = Credentials(group, directory, password)
+    return tuple(Listener(f'{group}-{i}', address, credentials)
+                 for i, address in enumerate(addresses, 1))
 
 
 def copy_credentials(directory: Path, listeners: Sequence[Listener]) -> None:
-    for listener in listeners:
+    for credentials in dict.fromkeys(listener.credentials for listener in listeners):
         for source, suffix in [('stunnel_cert.pem', 'cert'), ('private_key.pem', 'key')]:
-            target = directory / f'{listener.name}-{suffix}.pem'
-            shutil.copyfile(listener.material_dir / source, target)
+            target = directory / f'{credentials.name}-{suffix}.pem'
+            shutil.copyfile(credentials.material_dir / source, target)
             target.chmod(0o600)
 
 
@@ -154,10 +168,10 @@ def render_peers(table: str, peers: Sequence[Listener], transport: str) -> str:
     result = ''
     for peer in peers:
         result += (f'\n[[{table}]]\nserver_addr = "{peer.endpoint}"\n'
-                   f'server_name = "stunnel"\nserver_cert = "{peer.name}-cert.pem"\n'
-                   f'private_key = "{peer.name}-key.pem"\ntunnel_type = "{transport}"\n')
-        if peer.password:
-            result += f'\n[{table}.anytls]\npassword = "{peer.password}"\n'
+                   f'server_name = "stunnel"\nserver_cert = "{peer.credentials.name}-cert.pem"\n'
+                   f'private_key = "{peer.credentials.name}-key.pem"\ntunnel_type = "{transport}"\n')
+        if peer.credentials.password:
+            result += f'\n[{table}.anytls]\npassword = "{peer.credentials.password}"\n'
     return result
 
 
@@ -172,12 +186,12 @@ def write_client(directory: Path, options: Options, peers: Sequence[Listener]) -
 def write_server(directory: Path, options: Options, listener: Listener,
                  upstreams: Sequence[Listener] = ()) -> None:
     directory.mkdir(mode=0o700)
-    config = (f'listen = "{listener.endpoint.bind}"\npriv_key = "{listener.name}-key.pem"\n'
-              f'cert = "{listener.name}-cert.pem"\n')
+    config = (f'listen = "{listener.endpoint.bind}"\npriv_key = "{listener.credentials.name}-key.pem"\n'
+              f'cert = "{listener.credentials.name}-cert.pem"\n')
     if options.transport in ('quic', 's2n-quic'):
         config += f'\n[quic]\nserver_type = "{options.transport}"\n'
-    if listener.password:
-        config += f'\n[anytls]\npassword = "{listener.password}"\n'
+    if listener.credentials.password:
+        config += f'\n[anytls]\npassword = "{listener.credentials.password}"\n'
     (directory / 'config.toml').write_text(config + render_peers('upstreams', upstreams, options.transport))
     copy_credentials(directory, (listener, *upstreams))
 
@@ -190,32 +204,58 @@ def generate(options: Options) -> None:
             staged = Path(temporary)
             scratch = staged / 'credentials'
             scratch.mkdir(mode=0o700)
-            servers = tuple(create_listener(f'server-{i}', address, options, scratch)
-                            for i, address in enumerate(options.servers, 1))
+            servers = create_listeners('server', options.servers, options, scratch)
             for server in servers:
                 write_server(staged / server.name, options, server)
-            peers = servers
-            if options.relay:
-                relay = create_listener('relay', options.relay, options, scratch)
-                write_server(staged / 'relay', options, relay, servers)
-                peers = (relay,)
-            write_client(staged / 'client', options, peers)
+            relays = create_listeners('relay', options.relays, options, scratch)
+            for relay in relays:
+                write_server(staged / relay.name, options, relay, servers)
+            write_client(staged / 'client', options, relays or servers)
             shutil.rmtree(scratch)
-            roles = [s.name for s in servers] + (['relay'] if options.relay else []) + ['client']
+            roles = [listener.name for listener in (*servers, *relays)] + ['client']
+            server_names = ', '.join(server.name for server in servers)
             instructions = ('# STunnel deployment\n\nGenerate with `python3 scripts/generate_configs.py`. '
                             'Output defaults to `./deployment` in the current working directory; override it with `--output`. '
-                            'The default relay address 198.51.100.20:12345 and server address 203.0.113.10:12345 are placeholders. '
-                            'They assume separate hosts; use distinct relay and server ports for a same-host setup. '
-                            'Before deployment, edit `client/config.toml` servers[].server_addr and, when present, '
-                            '`relay/config.toml` upstreams[].server_addr to your hosts. '
-                            'Use --no-relay when generating direct client-to-server bundles.\n\nCopy each complete role directory to its host. '
-                            'Run each command from the parent of the copied role directory. Certificate paths resolve from the working directory. Put the binaries on PATH.\n\n')
+                            'Output must be a new directory. Existing output is refused.\n\n'
+                            f'Transport: `{options.transport}`. HTTP proxy: `{options.http_listen}`. '
+                            f'SOCKS5 proxy: `{options.socks5_listen}`. No telemetry destination is configured.\n\n')
+            if relays:
+                instructions += (f'The client tries [{", ".join(relay.name for relay in relays)}] in order. '
+                                 f'Each relay tries [{server_names}] in order. '
+                                 'Relays are alternatives. Each flow uses one relay followed by one server. '
+                                 'Before deployment, edit `client/config.toml` servers[].server_addr and every '
+                                 '`relay-N/config.toml` upstreams[].server_addr to your hosts.\n\n')
+            else:
+                instructions += (f'The client connects directly to [{server_names}] in order. '
+                                 'Before deployment, edit `client/config.toml` servers[].server_addr to your hosts.\n\n')
+            for listener in (*servers, *relays):
+                instructions += f'- `{listener.name}` advertises `{listener.endpoint}`.\n'
+            instructions += ('\nDocumentation addresses are placeholders for separate hosts. '
+                             'Use distinct relay and server ports for a same-host setup. '
+                             'Explicit --relay and --server lists replace their defaults independently and retain listed order. '
+                             'Use --no-relay to generate direct client-to-server bundles.\n\n'
+                             'To generate an additional relay or server, repeat --relay or --server for every endpoint in that layer. '
+                             'To add one by hand, copy an existing bundle from the same role group and update its listen address. '
+                             'Reuse that group certificate, private key, and AnyTLS password. '
+                             'Add its address entry to the client for a relay, or to every relay for a server. '
+                             'In direct mode, add a new server address to the client. No new credentials are needed. '
+                             'Regenerating creates fresh credentials for each group and rotates every listener in that group. '
+                             'Distribute all regenerated bundles together.\n\n'
+                             'All relays share relay-cert.pem, relay-key.pem, and one AnyTLS password. '
+                             'All servers share a separate server-cert.pem, server-key.pem, and AnyTLS password. '
+                             'Other transports omit passwords. Direct mode generates only server credentials. '
+                             'The client holds relay credentials, or only server credentials in direct mode. Each relay holds both groups. '
+                             'Each server holds only server credentials. Mutual TLS requires both the certificate and private key on each end of a hop.\n\n'
+                             'Copy each complete role directory to its host. '
+                             'Start all servers, then all relays if present, then the client. '
+                             'Run each command from the parent of the copied role directory. '
+                             'Certificate paths resolve from the working directory. Put the binaries on PATH.\n\n')
             for role in roles:
                 binary = 'stunnel_client' if role == 'client' else 'stunnel_server'
                 instructions += f'```sh\ncd {role}\n{binary} --config config.toml\n```\n\n'
             instructions += ('Servers start TCP and UDP listeners on the configured port. '
                              'The server still starts its default UDP QUIC listener when [quic] is omitted. '
-                             'With the default route strategy, servers are tried in their listed order. The TLS name stunnel matches the certificate SAN; it is not a DNS destination. Keep all bundles private.\n')
+                             'With the default failover strategy, the client tries its peers in listed order and each relay tries its servers in listed order. Failover applies to new flows; existing flows stay on their selected peers. The TLS name stunnel matches the certificate SAN; it is not a DNS destination. Keep all bundles private.\n')
             (staged / 'README.md').write_text(instructions)
             options.output.mkdir(mode=0o700)
             owns_output = True

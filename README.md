@@ -34,11 +34,13 @@ Simple SOCKS5/HTTP tunnel. SOCKS5 on client side provides NO AUTHENTICATION TCP/
 
 ## Usage
 
-To create portable client, relay, and server bundles with certificates, use the [deployment config generator](docs/generate-configs.md).
+To create portable bundles with certificates, use the [deployment config generator](docs/generate-configs.md). By default it generates `client/`, `relay-1/`, `relay-2/`, `server-1/`, and `server-2/` under a fresh `deployment/` directory. The client tries both relays in order, and each relay tries both servers in order. Repeat `--relay` or `--server` to replace either list independently, or use `--no-relay` for direct connections. The default transport is AnyTLS on port 4443.
 
 1. `./certgen` generates cert and private key
-2. modify `config/client.toml` and `config/server.toml`
+2. modify `config/client.toml` and `config/server.toml`, including their matching AnyTLS password placeholders
 3. start server(`./stunnel_server --config config/server.toml`) and client(`./stunnel_client --config config/client.toml`) with the same cert
+
+The basic configs bind proxies to loopback and leave telemetry disabled.
 
 Browser connect client address(`127.0.0.1:1080`) via SOCKS5 or connect client address(`127.0.0.1:1090`) via HTTP.
 
@@ -48,7 +50,7 @@ Set `tunnel_type = "anytls"` and point `server_addr` at the main server TCP addr
 
 ```toml
 # client.toml
-server_addr = "127.0.0.1:12345"
+server_addr = "127.0.0.1:4443"
 tunnel_type = "anytls"
 anytls = { password = "replace-with-a-shared-secret" }
 ```
@@ -70,6 +72,7 @@ back to the client, which connects to the local `target`.
 
 ```toml
 # client.toml
+tunnel_type = "quic" # or "s2n-quic"
 reverse_proxy = [
     { listen = "0.0.0.0:8081", target = "127.0.0.1:3000" },
     { listen = "0.0.0.0:8082", target = "127.0.0.1:22" },

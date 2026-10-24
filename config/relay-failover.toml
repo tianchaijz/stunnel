@@ -1,4 +1,4 @@
-listen = "0.0.0.0:12345"
+listen = "0.0.0.0:4443"
 priv_key = "relay-key.pem"
 cert = "relay-cert.pem"
 
@@ -11,14 +11,14 @@ password = "replace-inbound-secret"
 # Upstreams are tried in order; established connections stay on the selected one.
 # Each server_name must match that upstream's TLS certificate.
 [[upstreams]]
-server_addr = "192.0.2.30:12345"
+server_addr = "192.0.2.30:4443"
 server_name = "primary.example"
 server_cert = "primary-cert.pem"
 private_key = "primary-key.pem"
 tunnel_type = "tlstcp"
 
 [[upstreams]]
-server_addr = "192.0.2.40:12345"
+server_addr = "192.0.2.40:4443"
 server_name = "backup.example"
 server_cert = "backup-cert.pem"
 private_key = "backup-key.pem"
