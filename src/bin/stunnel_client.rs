@@ -186,7 +186,7 @@ async fn main() {
     let route = if reverse {
         None
     } else {
-        match stunnel::tunnel::upstream::ForwardRoute::new(&config.servers) {
+        match stunnel::tunnel::upstream::ForwardRoute::new(&config.servers, config.route_strategy) {
             Ok(route) => Some(std::sync::Arc::new(route)),
             Err(error) => {
                 eprintln!("failed to configure servers: {error}");

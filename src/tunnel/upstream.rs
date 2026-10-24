@@ -1,6 +1,6 @@
 use super::{OpenTunnel, Tunnel};
 use crate::{
-    config::{PeerConfig, TunnelType},
+    config::{PeerConfig, RouteStrategy, TunnelType},
     metrics::TransportConnection,
     quic, tlstcp,
 };
@@ -50,15 +50,15 @@ pub enum Forwarding {
 }
 
 impl Forwarding {
-    pub fn new(peer: Option<&PeerConfig>) -> io::Result<Self> {
-        Self::from_peers(peer.map_or(&[], std::slice::from_ref))
+    pub fn new(peer: Option<&PeerConfig>, strategy: RouteStrategy) -> io::Result<Self> {
+        Self::from_peers(peer.map_or(&[], std::slice::from_ref), strategy)
     }
-    pub fn from_peers(peers: &[PeerConfig]) -> io::Result<Self> {
+    pub fn from_peers(peers: &[PeerConfig], strategy: RouteStrategy) -> io::Result<Self> {
         if peers.is_empty() {
             return Ok(Self::Direct);
         }
         Ok(Self::Upstream(Arc::new(Upstream {
-            route: Arc::new(ForwardRoute::new(peers)?),
+            route: Arc::new(ForwardRoute::new(peers, strategy)?),
             flows: Arc::new(Semaphore::new(MAX_RELAY_FLOWS)),
         })))
     }
@@ -387,41 +387,117 @@ impl Health {
         }
     }
 }
+struct RoutePeer {
+    health: Health,
+    weight: std::num::NonZeroU32,
+    credit: i128,
+}
+struct RouteState {
+    strategy: RouteStrategy,
+    peers: Box<[RoutePeer]>,
+}
+impl RouteState {
+    fn new(
+        strategy: RouteStrategy,
+        weights: impl IntoIterator<Item = std::num::NonZeroU32>,
+    ) -> Self {
+        Self {
+            strategy,
+            peers: weights
+                .into_iter()
+                .map(|weight| RoutePeer {
+                    health: Health::default(),
+                    weight,
+                    credit: 0,
+                })
+                .collect(),
+        }
+    }
+    fn reset_credits(&mut self) {
+        for peer in &mut self.peers {
+            peer.credit = 0;
+        }
+    }
+    fn primary(&mut self, now: Instant) -> Option<usize> {
+        if let Some((index, _)) = self
+            .peers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, peer)| {
+                if let HealthState::Cooling(until) = peer.health.state {
+                    (now >= until).then_some((index, until))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|&(index, until)| (until, index))
+        {
+            return Some(index);
+        }
+        let mut winner = None;
+        let mut total = 0i128;
+        for (index, peer) in self.peers.iter_mut().enumerate() {
+            if matches!(peer.health.state, HealthState::Ready) {
+                let weight = i128::from(peer.weight.get());
+                peer.credit += weight;
+                total += weight;
+                if winner.is_none_or(|(_, credit)| peer.credit > credit) {
+                    winner = Some((index, peer.credit));
+                }
+            }
+        }
+        let index = winner?.0;
+        self.peers[index].credit -= total;
+        Some(index)
+    }
+}
 struct Lease<'a> {
-    health: &'a std::sync::Mutex<Health>,
+    state: &'a std::sync::Mutex<RouteState>,
+    index: usize,
     epoch: u64,
     probe: bool,
     finished: bool,
 }
 impl<'a> Lease<'a> {
-    fn take(health: &'a std::sync::Mutex<Health>, now: Instant) -> Option<Self> {
-        let mut state = health.lock().unwrap();
-        if !state.eligible(now) {
+    fn take(
+        state: &'a std::sync::Mutex<RouteState>,
+        locked: &mut RouteState,
+        index: usize,
+        now: Instant,
+    ) -> Option<Self> {
+        let health = &mut locked.peers[index].health;
+        if !health.eligible(now) {
             return None;
         }
-        let probe = if let HealthState::Cooling(until) = state.state {
-            state.epoch += 1;
-            state.state = HealthState::Probing(until);
+        let probe = if let HealthState::Cooling(until) = health.state {
+            health.epoch += 1;
+            health.state = HealthState::Probing(until);
             true
         } else {
             false
         };
         Some(Self {
-            health,
-            epoch: state.epoch,
+            state,
+            index,
+            epoch: health.epoch,
             probe,
             finished: false,
         })
     }
     fn finish(mut self, evidence: Evidence) {
-        let mut health = self.health.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        let health = &mut state.peers[self.index].health;
         if health.epoch == self.epoch {
+            let was_ready = matches!(health.state, HealthState::Ready);
             if matches!(evidence, Evidence::PeerFailure) {
                 health.state = HealthState::Cooling(Instant::now() + COOLDOWN);
                 health.epoch += 1;
             } else if self.probe {
                 health.state = HealthState::Ready;
                 health.epoch += 1;
+            }
+            if was_ready != matches!(health.state, HealthState::Ready) {
+                state.reset_credits();
             }
         }
         self.finished = true;
@@ -432,7 +508,8 @@ impl Drop for Lease<'_> {
         if self.finished || !self.probe {
             return;
         }
-        let mut health = self.health.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        let health = &mut state.peers[self.index].health;
         if health.epoch == self.epoch
             && let HealthState::Probing(until) = health.state
         {
@@ -517,31 +594,107 @@ impl OpenError {
     }
 }
 
+#[derive(Default)]
+struct AttemptCursor {
+    started: bool,
+    primary: Option<usize>,
+    next: usize,
+}
+impl AttemptCursor {
+    fn select(&mut self, state: &mut RouteState, now: Instant) -> Option<usize> {
+        let weighted_primary = !self.started && state.strategy == RouteStrategy::WeightedRoundRobin;
+        self.started = true;
+        if weighted_primary {
+            self.primary = state.primary(now);
+            return self.primary;
+        }
+        while self.next < state.peers.len() {
+            let index = self.next;
+            self.next += 1;
+            if Some(index) != self.primary && state.peers[index].health.eligible(now) {
+                return Some(index);
+            }
+        }
+        None
+    }
+    fn remaining(&self, state: &RouteState, selected: usize, now: Instant) -> u32 {
+        1 + (self.next..state.peers.len())
+            .filter(|&index| {
+                index != selected
+                    && Some(index) != self.primary
+                    && state.peers[index].health.eligible(now)
+            })
+            .count() as u32
+    }
+}
+struct Attempt<'a> {
+    index: usize,
+    lease: Option<Lease<'a>>,
+    deadline: Instant,
+}
+
 struct Peer {
     transport: PeerTransport,
-    health: std::sync::Mutex<Health>,
 }
 pub struct ForwardRoute {
     peers: Box<[Peer]>,
+    state: std::sync::Mutex<RouteState>,
 }
 impl ForwardRoute {
-    pub fn new(peers: &[PeerConfig]) -> io::Result<Self> {
-        if peers.is_empty() {
+    pub fn new(peers: &[PeerConfig], strategy: RouteStrategy) -> io::Result<Self> {
+        if peers.is_empty() || peers.len() > u32::MAX as usize {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "route requires at least one peer",
+                "route requires 1..=u32::MAX peers",
             ));
         }
+        let state = std::sync::Mutex::new(RouteState::new(
+            strategy,
+            peers.iter().map(|peer| peer.weight),
+        ));
         let peers = peers
             .iter()
             .map(|peer| {
                 Ok(Peer {
                     transport: PeerTransport::new(peer)?,
-                    health: std::sync::Mutex::default(),
                 })
             })
             .collect::<io::Result<_>>()?;
-        Ok(Self { peers })
+        Ok(Self { peers, state })
+    }
+    fn next_attempt(
+        &self,
+        cursor: &mut AttemptCursor,
+        deadline: Instant,
+    ) -> io::Result<Option<Attempt<'_>>> {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        let remaining = deadline
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+            .ok_or_else(setup_timeout)?;
+        if self.peers.len() == 1 {
+            if cursor.started {
+                return Ok(None);
+            }
+            cursor.started = true;
+            return Ok(Some(Attempt {
+                index: 0,
+                lease: None,
+                deadline,
+            }));
+        }
+        let Some(index) = cursor.select(&mut state, now) else {
+            return Ok(None);
+        };
+        let budget = (remaining / cursor.remaining(&state, index, now)).min(MAX_ATTEMPT);
+        let lease = Lease::take(&self.state, &mut state, index, now)
+            .expect("selected peer is eligible under route lock");
+        Ok(Some(Attempt {
+            index,
+            lease: Some(lease),
+            deadline: now + budget,
+        }))
     }
     async fn setup(
         &self,
@@ -554,29 +707,15 @@ impl ForwardRoute {
             io::ErrorKind::NotConnected,
             "all forward peers are cooling or probing",
         );
-        for (index, peer) in self.peers.iter().enumerate() {
-            let now = Instant::now();
-            let remaining = deadline
-                .checked_duration_since(now)
-                .filter(|d| !d.is_zero())
-                .ok_or_else(setup_timeout)?;
-            let (lease, budget) = if self.peers.len() == 1 {
-                (None, remaining)
-            } else {
-                let eligible = self.peers[index..]
-                    .iter()
-                    .filter(|p| p.health.lock().unwrap().eligible(now))
-                    .count();
-                let Some(lease) = Lease::take(&peer.health, now) else {
-                    continue;
-                };
-                (
-                    Some(lease),
-                    (remaining / eligible.max(1) as u32).min(MAX_ATTEMPT),
-                )
-            };
-            let result = tokio::time::timeout_at(now + budget, async {
-                let stream = peer.transport.open().await?;
+        let mut cursor = AttemptCursor::default();
+        while let Some(Attempt {
+            index,
+            lease,
+            deadline: attempt_deadline,
+        }) = self.next_attempt(&mut cursor, deadline)?
+        {
+            let result = tokio::time::timeout_at(attempt_deadline, async {
+                let stream = self.peers[index].transport.open().await?;
                 let (reader, writer) = tokio::io::split(stream);
                 establish(Tunnel::new(writer, reader), request)
                     .await
@@ -695,6 +834,266 @@ mod tests {
     use std::{collections::VecDeque, sync::atomic::AtomicUsize, time::Duration};
     use tokio::{io::AsyncReadExt, sync::Notify};
 
+    fn weighted(peers: Vec<Peer>, weights: &[u32]) -> Arc<ForwardRoute> {
+        Arc::new(ForwardRoute {
+            peers: peers.into_boxed_slice(),
+            state: std::sync::Mutex::new(RouteState::new(
+                RouteStrategy::WeightedRoundRobin,
+                weights
+                    .iter()
+                    .map(|&w| std::num::NonZeroU32::new(w).unwrap()),
+            )),
+        })
+    }
+
+    #[test]
+    fn smooth_cycles_ties_and_maximum_weights_use_one_slot_per_peer() {
+        for weights in [
+            vec![3, 1],
+            vec![5, 1, 1],
+            vec![1, 1, 1],
+            vec![u32::MAX, u32::MAX],
+        ] {
+            let mut state = RouteState::new(
+                RouteStrategy::WeightedRoundRobin,
+                weights
+                    .iter()
+                    .map(|&w| std::num::NonZeroU32::new(w).unwrap()),
+            );
+            assert_eq!(state.peers.len(), weights.len());
+            let divisor = if weights[0] == u32::MAX { u32::MAX } else { 1 };
+            let expected: Vec<_> = weights.iter().map(|w| w / divisor).collect();
+            let mut counts = vec![0; weights.len()];
+            for _ in 0..expected.iter().sum::<u32>() {
+                counts[state.primary(Instant::now()).unwrap()] += 1;
+            }
+            assert_eq!(counts, expected);
+            assert!(state.peers.iter().all(|peer| peer.credit == 0));
+        }
+        let mut state = RouteState::new(
+            RouteStrategy::WeightedRoundRobin,
+            [std::num::NonZeroU32::MIN; 2],
+        );
+        assert_eq!(state.primary(Instant::now()), Some(0));
+        assert_eq!(state.primary(Instant::now()), Some(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn weighted_setups_share_schedule_and_expired_deadline_consumes_no_turn() {
+        let (a, ac) = peer((0..12).map(|_| Action::Bind("127.0.0.1:80")).collect());
+        let (b, bc) = peer((0..4).map(|_| Action::Bind("127.0.0.1:81")).collect());
+        let route = weighted(vec![a, b], &[3, 1]);
+        assert!(
+            ForwardRoute::setup(&route, &ForwardRequest::Udp, Instant::now())
+                .await
+                .is_err()
+        );
+        assert!(
+            route
+                .state
+                .lock()
+                .unwrap()
+                .peers
+                .iter()
+                .all(|p| p.credit == 0)
+        );
+        let tasks = (0..16).map(|_| {
+            let route = route.clone();
+            tokio::spawn(async move {
+                setup(&route).await.unwrap();
+            })
+        });
+        for task in futures::future::join_all(tasks).await {
+            task.unwrap();
+        }
+        assert_eq!((count(&ac), count(&bc)), (12, 4));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn weighted_fallback_attempts_each_peer_once_with_fair_budget() {
+        let (a, ac) = peer(vec![Action::Hang]);
+        let (b, bc) = peer(vec![Action::Hang]);
+        let (c, cc) = peer(vec![Action::Hang]);
+        let route = weighted(vec![a, b, c], &[1, 5, 1]);
+        let start = Instant::now();
+        assert_eq!(
+            setup(&route).await.err().unwrap().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(Instant::now() - start, RELAY_SETUP_TIMEOUT);
+        assert_eq!((count(&ac), count(&bc), count(&cc)), (1, 1, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fallback_cursor_skips_earlier_peer_permanently_but_checks_later_peer_when_reached() {
+        for later in [false, true] {
+            let (a, ac) = peer(vec![Action::Bind("127.0.0.1:80")]);
+            let (b, bc) = peer(vec![Action::Hang]);
+            let (c, cc) = peer(vec![Action::Bind("127.0.0.1:82")]);
+            let route = route(vec![a, b, c]);
+            {
+                let mut state = route.state.lock().unwrap();
+                state.peers[0].health.state =
+                    HealthState::Cooling(Instant::now() + Duration::from_secs(1));
+                state.peers[2].health.state = if later {
+                    HealthState::Cooling(Instant::now() + Duration::from_secs(1))
+                } else {
+                    HealthState::Probing(Instant::now())
+                };
+            }
+            let result = setup(&route).await;
+            assert_eq!(
+                (count(&ac), count(&bc), count(&cc)),
+                (0, 1, usize::from(later))
+            );
+            assert_eq!(result.is_ok(), later);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn due_tiny_weight_probe_is_exclusive_cancel_safe_and_resets_membership_credits() {
+        let route = weighted(vec![], &[u32::MAX, 1]);
+        let lease = {
+            let mut state = route.state.lock().unwrap();
+            state.primary(Instant::now());
+            Lease::take(&route.state, &mut state, 1, Instant::now()).unwrap()
+        };
+        lease.finish(Evidence::PeerFailure);
+        assert!(
+            route
+                .state
+                .lock()
+                .unwrap()
+                .peers
+                .iter()
+                .all(|p| p.credit == 0)
+        );
+        tokio::time::advance(COOLDOWN).await;
+        let lease = {
+            let mut state = route.state.lock().unwrap();
+            assert_eq!(state.primary(Instant::now()), Some(1));
+            let lease = Lease::take(&route.state, &mut state, 1, Instant::now()).unwrap();
+            assert!(Lease::take(&route.state, &mut state, 1, Instant::now()).is_none());
+            lease
+        };
+        drop(lease);
+        let mut state = route.state.lock().unwrap();
+        assert_eq!(state.primary(Instant::now()), Some(1));
+        let lease = Lease::take(&route.state, &mut state, 1, Instant::now()).unwrap();
+        state.primary(Instant::now());
+        drop(state);
+        lease.finish(Evidence::Neutral);
+        assert!(
+            route
+                .state
+                .lock()
+                .unwrap()
+                .peers
+                .iter()
+                .all(|p| p.credit == 0)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn weighted_cursor_never_revisits_skipped_earlier_peer_and_observes_later_due_peer() {
+        for later in [false, true] {
+            let (a, ac) = peer(vec![Action::Bind("127.0.0.1:80")]);
+            let (b, bc) = peer(vec![Action::Hang]);
+            let (c, cc) = peer(vec![Action::Fail(Evidence::Neutral)]);
+            let (d, dc) = peer(vec![Action::Bind("127.0.0.1:83")]);
+            let route = weighted(vec![a, b, c, d], &[1, 1, 5, 1]);
+            {
+                let mut state = route.state.lock().unwrap();
+                state.peers[0].health.state =
+                    HealthState::Cooling(Instant::now() + Duration::from_secs(1));
+                state.peers[3].health.state = if later {
+                    HealthState::Cooling(Instant::now() + Duration::from_secs(1))
+                } else {
+                    HealthState::Probing(Instant::now())
+                };
+            }
+            assert_eq!(setup(&route).await.is_ok(), later);
+            assert_eq!(
+                (count(&ac), count(&bc), count(&cc), count(&dc)),
+                (0, 1, 1, usize::from(later))
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_completion_preserves_current_credits_and_oldest_due_probe_wins() {
+        let route = weighted(vec![], &[3, 1, 1]);
+        let old = {
+            let mut state = route.state.lock().unwrap();
+            Lease::take(&route.state, &mut state, 0, Instant::now()).unwrap()
+        };
+        let newer = {
+            let mut state = route.state.lock().unwrap();
+            Lease::take(&route.state, &mut state, 0, Instant::now()).unwrap()
+        };
+        newer.finish(Evidence::PeerFailure);
+        tokio::time::advance(COOLDOWN).await;
+        let probe = {
+            let mut state = route.state.lock().unwrap();
+            Lease::take(&route.state, &mut state, 0, Instant::now()).unwrap()
+        };
+        probe.finish(Evidence::Neutral);
+        let credits: Vec<_> = {
+            let mut state = route.state.lock().unwrap();
+            state.primary(Instant::now());
+            state.peers.iter().map(|peer| peer.credit).collect()
+        };
+        old.finish(Evidence::PeerFailure);
+        let mut state = route.state.lock().unwrap();
+        assert_eq!(
+            state
+                .peers
+                .iter()
+                .map(|peer| peer.credit)
+                .collect::<Vec<_>>(),
+            credits
+        );
+        state.peers[0].health.state = HealthState::Cooling(Instant::now());
+        state.peers[1].health.state = HealthState::Cooling(Instant::now() - Duration::from_secs(1));
+        state.peers[2].health.state = HealthState::Cooling(Instant::now() - Duration::from_secs(1));
+        assert_eq!(state.primary(Instant::now()), Some(1));
+    }
+
+    #[test]
+    fn fallback_and_cancelled_or_failed_probe_preserve_scheduler_credits() {
+        let route = weighted(vec![], &[3, 1, 1]);
+        let now = Instant::now();
+        let mut state = route.state.lock().unwrap();
+        let mut cursor = AttemptCursor::default();
+        let primary = cursor.select(&mut state, now).unwrap();
+        let credits: Vec<_> = state.peers.iter().map(|p| p.credit).collect();
+        assert_ne!(cursor.select(&mut state, now), Some(primary));
+        assert_eq!(
+            state.peers.iter().map(|p| p.credit).collect::<Vec<_>>(),
+            credits
+        );
+        state.peers[2].health.state = HealthState::Cooling(now);
+        let probe = Lease::take(&route.state, &mut state, 2, now).unwrap();
+        state.primary(now);
+        let credits: Vec<_> = state.peers.iter().map(|p| p.credit).collect();
+        drop(state);
+        drop(probe);
+        let probe = {
+            let mut state = route.state.lock().unwrap();
+            assert_eq!(
+                state.peers.iter().map(|p| p.credit).collect::<Vec<_>>(),
+                credits
+            );
+            Lease::take(&route.state, &mut state, 2, now).unwrap()
+        };
+        probe.finish(Evidence::PeerFailure);
+        let state = route.state.lock().unwrap();
+        assert_eq!(
+            state.peers.iter().map(|p| p.credit).collect::<Vec<_>>(),
+            credits
+        );
+    }
+
     enum Action {
         Bind(&'static str),
         Fail(Evidence),
@@ -755,13 +1154,16 @@ mod tests {
                 transport: PeerTransport {
                     transport: Transport::Test(open),
                 },
-                health: std::sync::Mutex::default(),
             },
             calls,
         )
     }
     fn route(peers: Vec<Peer>) -> Arc<ForwardRoute> {
         Arc::new(ForwardRoute {
+            state: std::sync::Mutex::new(RouteState::new(
+                RouteStrategy::Failover,
+                vec![std::num::NonZeroU32::MIN; peers.len()],
+            )),
             peers: peers.into_boxed_slice(),
         })
     }
@@ -1038,7 +1440,13 @@ mod tests {
         let route = route(vec![a, b]);
         let other = route.clone();
         let first = tokio::spawn(async move {
-            let lease = Lease::take(&other.peers[0].health, Instant::now()).unwrap();
+            let lease = Lease::take(
+                &other.state,
+                &mut other.state.lock().unwrap(),
+                0,
+                Instant::now(),
+            )
+            .unwrap();
             let error = other.peers[0].transport.open().await.err().unwrap();
             lease.finish(error.evidence);
         });
@@ -1073,6 +1481,7 @@ mod tests {
             Self {
                 directory,
                 config: PeerConfig {
+                    weight: std::num::NonZeroU32::MIN,
                     server_addr: "127.0.0.1:9".parse().unwrap(),
                     server_name: "localhost".into(),
                     server_cert,
@@ -1117,7 +1526,6 @@ mod tests {
         identity.config.tunnel_type = TunnelType::AnyTls;
         let primary = Peer {
             transport: PeerTransport::new(&identity.config).unwrap(),
-            health: std::sync::Mutex::default(),
         };
         let (backup, calls) = peer(vec![
             Action::Bind("127.0.0.1:81"),
@@ -1155,12 +1563,27 @@ mod tests {
         ] {
             let mut backup = identity.config.clone();
             backup.tunnel_type = transport;
-            assert!(ForwardRoute::new(&[identity.config.clone(), backup.clone()]).is_ok());
+            assert!(
+                ForwardRoute::new(
+                    &[identity.config.clone(), backup.clone()],
+                    RouteStrategy::Failover
+                )
+                .is_ok()
+            );
             backup.server_cert = identity.directory.join("missing.pem");
-            assert!(ForwardRoute::new(&[identity.config.clone(), backup.clone()]).is_err());
+            assert!(
+                ForwardRoute::new(
+                    &[identity.config.clone(), backup.clone()],
+                    RouteStrategy::Failover
+                )
+                .is_err()
+            );
             backup.server_cert = identity.config.server_cert.clone();
             backup.server_name = "invalid server name".into();
-            assert!(ForwardRoute::new(&[identity.config.clone(), backup]).is_err());
+            assert!(
+                ForwardRoute::new(&[identity.config.clone(), backup], RouteStrategy::Failover)
+                    .is_err()
+            );
         }
     }
 
@@ -1169,7 +1592,6 @@ mod tests {
         let identity = Identity::new();
         let primary = Peer {
             transport: PeerTransport::new(&identity.config).unwrap(),
-            health: std::sync::Mutex::default(),
         };
         let (backup, bc) = peer(vec![
             Action::Bind("127.0.0.1:81"),

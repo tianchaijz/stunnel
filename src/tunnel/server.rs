@@ -418,15 +418,19 @@ mod relay_tests {
             })
             .await
             .unwrap();
-            let route = Forwarding::new(Some(&PeerConfig {
-                server_addr: addr,
-                server_name: "localhost".into(),
-                server_cert: cert_path,
-                private_key: key,
-                tunnel_type: TunnelType::TlsTcp,
-                anytls: None,
-                quic: Default::default(),
-            }))
+            let route = Forwarding::new(
+                Some(&PeerConfig {
+                    weight: std::num::NonZeroU32::MIN,
+                    server_addr: addr,
+                    server_name: "localhost".into(),
+                    server_cert: cert_path,
+                    private_key: key,
+                    tunnel_type: TunnelType::TlsTcp,
+                    anytls: None,
+                    quic: Default::default(),
+                }),
+                crate::config::RouteStrategy::Failover,
+            )
             .unwrap();
             Self {
                 route,

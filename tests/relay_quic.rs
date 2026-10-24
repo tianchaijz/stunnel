@@ -147,15 +147,19 @@ impl Exit {
             }
             _ => unreachable!(),
         };
-        let route = Forwarding::new(Some(&PeerConfig {
-            server_addr: addr,
-            server_name: "localhost".into(),
-            server_cert: config.cert,
-            private_key: config.priv_key,
-            tunnel_type: backend,
-            anytls: None,
-            quic: Default::default(),
-        }))
+        let route = Forwarding::new(
+            Some(&PeerConfig {
+                weight: std::num::NonZeroU32::MIN,
+                server_addr: addr,
+                server_name: "localhost".into(),
+                server_cert: config.cert,
+                private_key: config.priv_key,
+                tunnel_type: backend,
+                anytls: None,
+                quic: Default::default(),
+            }),
+            stunnel::config::RouteStrategy::Failover,
+        )
         .unwrap();
         Self {
             route,

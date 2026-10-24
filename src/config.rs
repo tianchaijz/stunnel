@@ -1,6 +1,7 @@
 use std::{
     fs, io,
     net::SocketAddr,
+    num::NonZeroU32,
     path::{Path, PathBuf},
 };
 
@@ -30,6 +31,14 @@ pub enum QuicBackend {
     S2nQuic,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteStrategy {
+    #[default]
+    Failover,
+    WeightedRoundRobin,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReverseProxyConfig {
     pub listen: SocketAddr,
@@ -39,6 +48,8 @@ pub struct ReverseProxyConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "RawClientConfig")]
 pub struct ClientConfig {
+    #[serde(default)]
+    pub route_strategy: RouteStrategy,
     pub socks5_listen: SocketAddr,
     pub http_listen: SocketAddr,
     pub servers: Vec<PeerConfig>,
@@ -54,6 +65,8 @@ pub struct ClientConfig {
 
 #[derive(Deserialize)]
 struct RawClientConfig {
+    #[serde(default)]
+    route_strategy: RouteStrategy,
     socks5_listen: SocketAddr,
     http_listen: SocketAddr,
     servers: Option<Vec<PeerConfig>>,
@@ -88,6 +101,7 @@ impl TryFrom<RawClientConfig> for ClientConfig {
             ],
         };
         Ok(Self {
+            route_strategy: raw.route_strategy,
             socks5_listen: raw.socks5_listen,
             http_listen: raw.http_listen,
             servers,
@@ -102,6 +116,8 @@ impl TryFrom<RawClientConfig> for ClientConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerConfig {
+    #[serde(default = "default_weight")]
+    pub weight: NonZeroU32,
     pub server_addr: SocketAddr,
     pub server_name: String,
     pub server_cert: PathBuf,
@@ -112,6 +128,10 @@ pub struct PeerConfig {
 
     #[serde(default)]
     pub quic: QuicConfig,
+}
+
+fn default_weight() -> NonZeroU32 {
+    NonZeroU32::MIN
 }
 
 impl PeerConfig {
@@ -170,6 +190,8 @@ pub struct ServerQuicConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "RawServerConfig")]
 pub struct ServerConfig {
+    #[serde(default)]
+    pub route_strategy: RouteStrategy,
     pub upstreams: Vec<PeerConfig>,
 
     pub listen: SocketAddr,
@@ -187,6 +209,8 @@ pub struct ServerConfig {
 
 #[derive(Deserialize)]
 struct RawServerConfig {
+    #[serde(default)]
+    route_strategy: RouteStrategy,
     upstream: Option<PeerConfig>,
     upstreams: Option<Vec<PeerConfig>>,
     listen: SocketAddr,
@@ -209,6 +233,7 @@ impl TryFrom<RawServerConfig> for ServerConfig {
             (peer, None) => peer.into_iter().collect(),
         };
         Ok(Self {
+            route_strategy: raw.route_strategy,
             upstreams,
             listen: raw.listen,
             priv_key: raw.priv_key,
@@ -381,10 +406,12 @@ mod tests {
     #[test]
     fn tls_tcp_ignores_quic_and_reverse_proxy_config() {
         let config = ClientConfig {
+            route_strategy: RouteStrategy::Failover,
             otel: client_otel(),
             socks5_listen: "127.0.0.1:1080".parse().unwrap(),
             http_listen: "127.0.0.1:8080".parse().unwrap(),
             servers: vec![crate::config::PeerConfig {
+                weight: std::num::NonZeroU32::MIN,
                 server_addr: "127.0.0.1:12345".parse().unwrap(),
                 server_name: "stunnel".to_string(),
                 server_cert: PathBuf::new(),
@@ -526,6 +553,56 @@ mod failover_tests {
     const CLIENT: &str = "socks5_listen='127.0.0.1:1080'\nhttp_listen='127.0.0.1:8080'\n";
     const SERVER: &str = "listen='127.0.0.1:443'\npriv_key='key.pem'\ncert='cert.pem'\n";
     const PEER: &str = "server_addr='127.0.0.1:444'\nserver_name='exit'\nserver_cert='exit.pem'\nprivate_key='exit.key'\ntunnel_type='quic'\n";
+
+    #[test]
+    fn routing_defaults_all_forms_and_invalid_values() {
+        for strategy in ["failover", "weighted_round_robin"] {
+            let policy = format!("route_strategy='{strategy}'\n");
+            for list in [false, true] {
+                let table = if list { "[[servers]]\n" } else { "" };
+                let config: ClientConfig =
+                    toml::from_str(&format!("{CLIENT}{policy}{table}{PEER}weight=3\n")).unwrap();
+                assert_eq!(config.servers[0].weight.get(), 3);
+                assert_eq!(
+                    config.route_strategy == RouteStrategy::Failover,
+                    strategy == "failover"
+                );
+                for invalid in ["0", "-1", "1.5", "4294967296", "'3'"] {
+                    assert!(
+                        toml::from_str::<ClientConfig>(&format!(
+                            "{CLIENT}{policy}{table}{PEER}weight={invalid}\n"
+                        ))
+                        .is_err()
+                    );
+                }
+            }
+            for table in ["[upstream]", "[[upstreams]]"] {
+                let config: ServerConfig = toml::from_str(&format!(
+                    "{SERVER}{policy}{table}\n{PEER}weight=4294967295\n"
+                ))
+                .unwrap();
+                assert_eq!(config.upstreams[0].weight.get(), u32::MAX);
+            }
+            let config: ServerConfig =
+                toml::from_str(&format!("{SERVER}{policy}unknown_field=true\n")).unwrap();
+            assert!(config.upstreams.is_empty());
+        }
+        let config: ClientConfig = toml::from_str(&format!("{CLIENT}{PEER}")).unwrap();
+        assert_eq!(config.route_strategy, RouteStrategy::Failover);
+        assert_eq!(config.servers[0].weight.get(), 1);
+        for policy in ["round_robin", "weighted", "FAILOVER"] {
+            assert!(
+                toml::from_str::<ClientConfig>(&format!(
+                    "{CLIENT}route_strategy='{policy}'\n{PEER}"
+                ))
+                .is_err()
+            );
+            assert!(
+                toml::from_str::<ServerConfig>(&format!("{SERVER}route_strategy='{policy}'\n"))
+                    .is_err()
+            );
+        }
+    }
 
     #[cfg(not(target_os = "macos"))]
     #[test]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify ordered client/relay failover with real encrypted transports.
+"""Verify ordered and weighted client/relay routing with real encrypted transports.
 
 Run with STUNNEL_BIN_DIR pointing at built certgen/client/server binaries.
 Requires Linux user/network namespaces, iproute2 and nsenter. Each peer has
@@ -120,10 +120,11 @@ class Peer:
     transport: str
     address: str
     password: str = 'correct-secret'
+    weight: int = 1
 
     def config(self, directory, table):
         text = relay.peer(directory / self.name, self.transport, self.address, self.password)
-        return '[[' + table + ']]\n' + text.replace('[anytls]', '[' + table + '.anytls]')
+        return '[[' + table + ']]\nweight = %d\n' % self.weight + text.replace('[anytls]', '[' + table + '.anytls]')
 
 
 class Topology(relay.Topology):
@@ -186,7 +187,7 @@ class Topology(relay.Topology):
             yield child
 
     @contextlib.contextmanager
-    def frontend(self, side, peers):
+    def frontend(self, side, peers, strategy="failover"):
         socks, http = smoke.free_port(), smoke.free_port()
         config = 'socks5_listen = "127.0.0.1:%d"\nhttp_listen = "127.0.0.1:%d"\n' % (socks, http)
         with contextlib.ExitStack() as stack:
@@ -194,11 +195,12 @@ class Topology(relay.Topology):
                 port = smoke.free_port()
                 path = self.directory / 'relay.toml'
                 relay.server_config(path, self.directory, 'tlstcp', 'correct-secret')
-                path.write_text(path.read_text().replace('23200', str(port)) + '\n' + '\n'.join(peer.config(self.directory, 'upstreams') for peer in peers))
+                path.write_text('route_strategy = "%s"\n' % strategy + path.read_text().replace('23200', str(port)) + '\n' + '\n'.join(peer.config(self.directory, 'upstreams') for peer in peers))
                 process = stack.enter_context(smoke.process('stunnel_server', path, self.directory, 'relay'))
                 smoke.ready(process, port)
                 config += relay.peer(self.directory, 'tlstcp', '127.0.0.1:%d' % port, 'correct-secret')
             else:
+                config += 'route_strategy = "%s"\n' % strategy
                 config += '\n'.join(peer.config(self.directory, 'servers') for peer in peers)
             path = self.directory / 'client.toml'
             path.write_text(config)
@@ -223,8 +225,7 @@ def exchange(conn, marker, payload):
     assert smoke.exact(conn, len(marker) + 1 + len(payload)) == marker.encode() + b':' + payload
 
 
-def flows(topology, ports, marker, label, target=TARGET):
-    socks, http = ports
+def tcp_flow(topology, http, marker, label, target=TARGET):
     tcp = (label + '-tcp\n').encode()
     before = {name: len(topology.events(name, 'tcp')) for name in topology.pids}
     started = time.monotonic()
@@ -233,8 +234,9 @@ def flows(topology, ports, marker, label, target=TARGET):
         exchange(conn, marker, tcp)
     for name in topology.pids:
         assert topology.events(name, 'tcp')[before[name]:] == ([tcp] if name == marker else []), 'TCP application data duplicated or sent to wrong peer'
-    if target != TARGET:
-        return
+
+
+def udp_flow(topology, socks, marker, label):
     udp_payload = (label + '-udp').encode()
     before = {name: len(topology.events(name, 'udp')) for name in topology.pids}
     control, address = smoke.socks_open(socks, 3, ('0.0.0.0', 0))
@@ -248,6 +250,14 @@ def flows(topology, ports, marker, label, target=TARGET):
         assert response == packet + marker.encode() + b':' + udp_payload, 'UDP selected wrong peer or corrupted datagram'
     for name in topology.pids:
         assert topology.events(name, 'udp')[before[name]:] == ([udp_payload] if name == marker else []), 'UDP application data duplicated or sent to wrong peer'
+
+
+
+def flows(topology, ports, marker, label, target=TARGET):
+    socks, http = ports
+    tcp_flow(topology, http, marker, label, target)
+    if target == TARGET:
+        udp_flow(topology, socks, marker, label)
 
 
 def rejected(http):
@@ -348,8 +358,45 @@ def verify(topology, exhaustive):
             print('PASS', side, 'cooldown expiry restores primary while established backup survives', flush=True)
 
 
+def verify_weighted(topology):
+    cycle = ('primary', 'primary', 'backup', 'primary')
+    for side in ('client', 'relay'):
+        for index, transport in enumerate(TRANSPORTS):
+            primary = topology.peer('primary', transport)
+            primary.weight = 3
+            backup = topology.peer('backup', TRANSPORTS[(index + 1) % len(TRANSPORTS)])
+            with topology.backend('primary'), topology.backend('backup'), topology.server(backup):
+                with topology.server(primary), topology.frontend(side, [primary, backup], 'weighted_round_robin') as ports:
+                    for kind, probe, port in [('tcp', tcp_flow, ports[1]), ('udp', udp_flow, ports[0])]:
+                        before = {name: len(topology.events(name, kind)) for name in ('primary', 'backup')}
+                        for flow in range(8):
+                            probe(topology, port, cycle[flow % 4], side + '-' + transport + '-weighted-' + kind + str(flow))
+                        for name, expected in [('primary', 6), ('backup', 2)]:
+                            assert len(topology.events(name, kind)) - before[name] == expected, kind + ' weighted ratio differs from 3:1'
+                    with tcp_open(ports[1]) as pinned:
+                        exchange(pinned, 'primary', b'weighted-pinned-before\n')
+                        tcp_flow(topology, ports[1], 'primary', side + '-weighted-pinned')
+                        udp_flow(topology, ports[0], 'backup', side + '-weighted-pinned')
+                        exchange(pinned, 'primary', b'weighted-pinned-after\n')
+                        control, address = smoke.socks_open(ports[0], 3, ('0.0.0.0', 0))
+                        with control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                            udp.settimeout(13)
+                            packet = b'\x00\x00\x00\x01' + socket.inet_aton('127.0.0.1') + struct.pack('!H', TARGET)
+                            for payload in (b'weighted-udp-before', b'weighted-udp-after'):
+                                before = {name: len(topology.events(name, 'udp')) for name in topology.pids}
+                                udp.sendto(packet + payload, ('127.0.0.1', address[1]))
+                                assert udp.recvfrom(65535)[0] == packet + b'primary:' + payload, 'established UDP association moved peers'
+                                for name in topology.pids:
+                                    assert topology.events(name, 'udp')[before[name]:] == ([payload] if name == 'primary' else []), 'pinned UDP payload duplicated'
+                                tcp_flow(topology, ports[1], 'primary', side + '-between-pinned-datagrams-' + payload.decode())
+                with topology.frontend(side, [primary, backup], 'weighted_round_robin') as ports:
+                    flows(topology, ports, 'backup', side + '-' + transport + '-weighted-primary-down')
+            print('PASS', side, transport, 'weighted shared TCP/UDP 3:1, exact once, established flow stays pinned, failed-primary fallback', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--weighted-only', action='store_true', help='run only weighted routing checks')
     parser.add_argument('--exhaustive', action='store_true', help='also wait for real 30-second cooldown expiry on client and relay')
     parser.add_argument('--isolated', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--outer-net-fd', type=int, help=argparse.SUPPRESS)
@@ -364,7 +411,7 @@ def main():
         descriptor = os.open('/proc/self/ns/net', os.O_RDONLY)
         os.set_inheritable(descriptor, True)
         command = ['unshare', '--user', '--map-root-user', '--net', sys.executable, str(pathlib.Path(__file__).resolve()), '--isolated', '--outer-net-fd', str(descriptor)]
-        os.execvp('unshare', command + (['--exhaustive'] if args.exhaustive else []))
+        os.execvp('unshare', command + (['--exhaustive'] if args.exhaustive else []) + (['--weighted-only'] if args.weighted_only else []))
     if args.outer_net_fd is None or os.fstat(args.outer_net_fd).st_ino == os.stat('/proc/self/ns/net').st_ino:
         parser.error('launcher must create a separate network namespace')
     os.close(args.outer_net_fd)
@@ -376,8 +423,10 @@ def main():
             keys.mkdir()
             subprocess.run([str(smoke.BIN / 'certgen')], cwd=keys, check=True, capture_output=True)
         topology = Topology(directory, stack)
-        verify(topology, args.exhaustive)
-    print('PASS ordered failover runtime checks', flush=True)
+        if not args.weighted_only:
+            verify(topology, args.exhaustive)
+        verify_weighted(topology)
+    print('PASS ordered and weighted routing runtime checks', flush=True)
 
 
 if __name__ == '__main__':

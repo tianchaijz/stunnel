@@ -1,4 +1,4 @@
-# Ordered forward failover
+# Forward routing and failover
 
 Clients accept an ordered `[[servers]]` list. Relays accept an ordered `[[upstreams]]` list. The legacy flat client fields and relay `[upstream]` table remain single-peer configurations. A server with neither upstream form forwards directly.
 
@@ -6,9 +6,19 @@ Each peer requires `server_addr`, `server_name`, `server_cert`, `private_key`, a
 
 Examples are [client-failover.toml](../config/client-failover.toml) and [relay-failover.toml](../config/relay-failover.toml). These examples use a different transport and certificate for each peer.
 
+## Weighted round-robin
+
+Set top-level `route_strategy = "weighted_round_robin"` to distribute new TCP flows and UDP associations across peers. Omitted policy or `route_strategy = "failover"` preserves ordered failover. Set `weight = 3` within each peer entry to request three times the share of a peer with `weight = 1`. Weights default to one and must be integers from 1 through 4294967295, even in failover mode. The policy works with legacy flat client fields, `[[servers]]`, `[upstream]`, and `[[upstreams]]`. A direct server or singleton route behaves as before.
+
+The shared smooth weighted scheduler selects one primary per setup. Counts describe claimed attempts, including cancelled or failed attempts, rather than bytes, packets, successful connections, or underlying QUIC carriers. Stable healthy peers receive their configured proportions over complete weighted cycles. Equal scores favor configuration order. A due cooldown probe takes priority, with the oldest deadline first. Ready membership changes reset scores, so failures and recovery interrupt strict ratios.
+
+After a failed primary, fallback scans configuration order once, excluding that primary. Fallback does not change scheduler scores or multiply attempts by weight. An unavailable peer is checked when the scan reaches it and is never revisited in that setup. Established flows keep their selected peer.
+
+Manual configuration examples are [client-weighted.toml](../config/client-weighted.toml) and [relay-weighted.toml](../config/relay-weighted.toml). The configuration generator retains its existing interface.
+
 ## Setup and established traffic
 
-Each new TCP or UDP flow tries eligible peers once in configured order. An attempt includes opening the transport, sending the STunnel request, and receiving a valid bind reply. Failed setup can try the next peer, including failures that arrive after AnyTLS stream creation. The relay preserves the exit's original valid bind reply bytes.
+Under the default failover policy, each new TCP or UDP flow tries eligible peers once in configured order. An attempt includes opening the transport, sending the STunnel request, and receiving a valid bind reply. Failed setup can try the next peer, including failures that arrive after AnyTLS stream creation. The relay preserves the exit's original valid bind reply bytes.
 
 Application data stays local until a valid bind reply arrives. Setup retries may open destination TCP connections through multiple peers, but they do not replay application data. After a valid bind reply, downstream success delivery and data transfer cannot trigger another attempt. Established flows remain on the selected peer. Recovering a primary does not move or interrupt existing backup flows.
 
@@ -35,4 +45,4 @@ cargo build --bins
 STUNNEL_BIN_DIR="$PWD/target/debug" python3 scripts/verify_failover.py --exhaustive
 ```
 
-The script checks client and relay selection with separate peer credentials and destination markers. It covers TCP and UDP, failed setup, cooldown recovery, and established flows without replay. The exhaustive run includes two real 30-second cooldown waits. Run [the relay verification](relay.md#verify-the-route) separately to check the restricted-network topology and legacy reverse forwarding.
+The script checks client and relay selection with separate peer credentials and destination markers. It covers TCP and UDP, ordered and weighted selection across all transports, failed setup, cooldown recovery, and established flows without replay. The exhaustive run includes two real 30-second cooldown waits. Run [the relay verification](relay.md#verify-the-route) separately to check the restricted-network topology and legacy reverse forwarding.

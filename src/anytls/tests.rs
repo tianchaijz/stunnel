@@ -49,10 +49,12 @@ impl Fixture {
         )
         .unwrap();
         let config = ClientConfig {
+            route_strategy: crate::config::RouteStrategy::Failover,
             otel: crate::telemetry::OtelConfig::default(),
             socks5_listen: "127.0.0.1:0".parse().unwrap(),
             http_listen: "127.0.0.1:0".parse().unwrap(),
             servers: vec![crate::config::PeerConfig {
+                weight: std::num::NonZeroU32::MIN,
                 server_addr: listener.local_addr().unwrap(),
                 server_name: "localhost".into(),
                 server_cert: cert_path,
@@ -474,6 +476,7 @@ async fn cancelled_public_server_closes_authenticated_and_legacy_transports() {
     fixture.server.abort();
     assert!((&mut fixture.server).await.unwrap_err().is_cancelled());
     let config = ServerConfig {
+        route_strategy: crate::config::RouteStrategy::Failover,
         otel: crate::telemetry::OtelConfig::default(),
         upstreams: vec![],
         listen: fixture.config.servers[0].server_addr,
@@ -1059,8 +1062,11 @@ struct BackpressuredRelay {
 async fn backpressured_relay() -> BackpressuredRelay {
     use crate::tunnel::upstream::{Forwarding, MAX_RELAY_FLOWS};
     let fixture = Fixture::new().await;
-    let Forwarding::Upstream(upstream) = Forwarding::new(Some(&fixture.config.servers[0])).unwrap()
-    else {
+    let Forwarding::Upstream(upstream) = Forwarding::new(
+        Some(&fixture.config.servers[0]),
+        crate::config::RouteStrategy::Failover,
+    )
+    .unwrap() else {
         unreachable!()
     };
     let permits = (0..MAX_RELAY_FLOWS - 1)
@@ -1176,6 +1182,7 @@ async fn public_server_uses_configured_upstream() {
     relay.server.abort();
     assert!((&mut relay.server).await.unwrap_err().is_cancelled());
     let config = ServerConfig {
+        route_strategy: crate::config::RouteStrategy::Failover,
         otel: crate::telemetry::OtelConfig::default(),
         upstreams: vec![exit.config.servers[0].clone()],
         listen: relay.config.servers[0].server_addr,

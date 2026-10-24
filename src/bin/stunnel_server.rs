@@ -128,7 +128,7 @@ async fn main() {
         }
     };
 
-    let route = match Forwarding::from_peers(&config.upstreams) {
+    let route = match Forwarding::from_peers(&config.upstreams, config.route_strategy) {
         Ok(route) => route,
         Err(error) => {
             eprintln!("failed to configure upstream: {error}");

@@ -215,7 +215,7 @@ def generate(options: Options) -> None:
                 instructions += f'```sh\ncd {role}\n{binary} --config config.toml\n```\n\n'
             instructions += ('Servers start TCP and UDP listeners on the configured port. '
                              'The server still starts its default UDP QUIC listener when [quic] is omitted. '
-                             'Servers are tried in their listed order. The TLS name stunnel matches the certificate SAN; it is not a DNS destination. Keep all bundles private.\n')
+                             'With the default route strategy, servers are tried in their listed order. The TLS name stunnel matches the certificate SAN; it is not a DNS destination. Keep all bundles private.\n')
             (staged / 'README.md').write_text(instructions)
             options.output.mkdir(mode=0o700)
             owns_output = True
